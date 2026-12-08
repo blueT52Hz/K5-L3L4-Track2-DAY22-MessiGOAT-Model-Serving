@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
+from pathlib import Path
 
 from _common import ROOT, find_model, save, stamp, table
 
@@ -42,11 +44,11 @@ def payload_fn(prefix: str, n_predict: int):
     return make
 
 
-async def warm_up(url, make, np_):
+async def warm_up(url, make, np_, timeout=600.0):
     from servekit.client import complete
     out = []
     for rnd in range(2):
-        out += await asyncio.gather(*(complete(url, make(10_000 + rnd * 100 + k), 600) for k in range(np_)))
+        out += await asyncio.gather(*(complete(url, make(10_000 + rnd * 100 + k), timeout) for k in range(np_)))
     return out
 
 
@@ -64,6 +66,8 @@ def main():
     ap.add_argument("--seed", type=int, default=22)
     ap.add_argument("--stop-factor", type=float, default=2.5, help="bỏ các rate cao hơn khi p95 TTFT > factor × SLO")
     ap.add_argument("--timeout", type=float, default=30.0, help="request lâu hơn thế bị tính là lỗi (đã vỡ SLO)")
+    ap.add_argument("--min-levels", type=int, default=0, help="luôn đo ít nhất chừng này mức rate trước khi được dừng sớm")
+    ap.add_argument("--warmup-timeout", type=float, default=600.0, help="CPU chậm + -np lớn: np prefill lạnh 3k token chạy cùng lúc")
     ap.add_argument("--port", type=int, default=8792)
     a = ap.parse_args()
     model = find_model(a.model, "*Q4_K_M*.gguf")
@@ -71,12 +75,23 @@ def main():
     per_slot = 4096 if a.n_predict <= 512 else 8192  # 3k-token prompt + output must fit in one slot
 
     rates, curves = a.rates, []
+    # resume: each finished -np curve is checkpointed with the settings it was measured under
+    sig = {"model": Path(model).name, "n": a.n, "n_predict": a.n_predict, "prefix": a.prefix, "slo_ttft": a.slo_ttft,
+           "slo_itl": a.slo_itl, "burstiness": a.burstiness, "seed": a.seed, "timeout": a.timeout, "rates_arg": a.rates}
     for np_ in a.np:
+        ckpt = ROOT / "results" / "logs" / f"sweep-curve-np{np_}.json"
+        if ckpt.exists():
+            saved = json.loads(ckpt.read_text(encoding="utf-8"))
+            if saved["sig"] == sig and (not rates or saved["rates"] == rates):
+                print(f"✓ -np {np_}: dùng lại đường đã đo ({ckpt.relative_to(ROOT)})")
+                rates = saved["rates"]
+                curves.append(saved["curve"])
+                continue
         log = ROOT / "results" / "logs" / f"sweep-np{np_}.log"
         with llama_server(model, a.port, per_slot * np_, np_, log=log) as (url, argv):
             # Warm-up: llama.cpp keeps one cache PER SLOT. np requests at once put the shared prefix into every slot
             # (otherwise the first requests of the sweep pay a cold 3k-token prefill on each new slot).
-            warm = asyncio.run(warm_up(url, make, np_))
+            warm = asyncio.run(warm_up(url, make, np_, a.warmup_timeout))
             alone = complete_sync(url, make(19_999))  # one request with the server otherwise idle
             if not alone.ok or not all(w.ok for w in warm):
                 raise SystemExit(f"Warm-up lỗi: {[w.error for w in warm + [alone] if not w.ok][:2]}")
@@ -96,11 +111,12 @@ def main():
                 print(f"  -np {np_}  rate {rate:6.3f}/s  p95 TTFT {s['ttft_p95_s'] or math.nan:7.2f}s  ITL p50 "
                       f"{(s['itl_p50_s'] or math.nan) * 1000:5.0f}ms  xong {s['achieved_rps']:.2f}/s  goodput {s['goodput_rps'] or 0:.3f}/s"
                       f"{'' if s['stable'] else '  ⚠ hàng chờ đang dài ra'}{'  lỗi ' + str(s['n_err']) if s['n_err'] else ''}")
-                if (s["ttft_p95_s"] and s["ttft_p95_s"] > a.stop_factor * a.slo_ttft) or (s["stable"] is False and len(pts) >= 2
-                                                                                         and pts[-2].get("stable") is False):
+                if len(pts) >= a.min_levels and ((s["ttft_p95_s"] and s["ttft_p95_s"] > a.stop_factor * a.slo_ttft) or (s["stable"] is False and len(pts) >= 2
+                                                                                         and pts[-2].get("stable") is False)):
                     break  # two unstable levels in a row: the rest of the ladder only costs time
         k = knee(pts, a.slo_ttft)
         curves.append({"np": np_, "ctx": per_slot * np_, "argv": [argv[0].split("/")[-1]] + argv[1:], "points": pts, "knee_rate": k})
+        ckpt.write_text(json.dumps({"sig": sig, "rates": rates, "curve": curves[-1]}, ensure_ascii=False, indent=1), encoding="utf-8")
 
     print(table([[c["np"], c["knee_rate"], max((p["goodput_rps"] or 0) for p in c["points"]),
                   next((f"{p['itl_p50_s'] * 1000:.0f}" for p in c["points"] if p["itl_p50_s"]), None)] for c in curves],

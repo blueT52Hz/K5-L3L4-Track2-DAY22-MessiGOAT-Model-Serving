@@ -12,7 +12,7 @@ Model: Qwen3-8B (Q4_K_M, Q8_0 từ `Qwen/Qwen3-8B-GGUF`) · Ngày đo: 2026-12-0
 | Bản quant khuyến nghị | [điền tên file] | `results/quant.json` |
 | Số slot (-np) | [điền] | `results/sweep.json` |
 | Knee dưới SLO (req/s) | [điền] | `results/sweep.json` |
-| SLO đã ghi trước khi đo | TTFT p95 ≤ [điền] s · ITL ≤ [điền] ms | |
+| SLO đã ghi trước khi đo | TTFT p95 ≤ 15 s · ITL ≤ 500 ms (nới từ 2 s / 100 ms của đề, xem mục 4) | `results/sweep.json` → `slo` |
 
 ## 1 · KV calculator
 
@@ -88,7 +88,31 @@ Lý do: Qwen3-8B lớn hơn 0.6B nhiều nên chịu quant tốt hơn, vì vậy
 
 ## 4 · Knee
 
-[điền: p95 TTFT theo rate cho từng -np, knee của từng đường, đổi lại ITL thế nào khi thêm slot.]
+**SLO (ghi lúc 2026-12-08 20:41, trước khi chạy `steps/4_sweep.py`): TTFT p95 ≤ 15 s · ITL ≤ 500 ms.**
+Vì sao không dùng 2 s / 100 ms của đề: số đo ở task 2 cho thấy máy này, khi **rảnh và chỉ có 1 request** với prefix đã nằm trong cache, cho TTFT trung vị 9,15 s và ITL ≈ 362 ms. SLO của đề vì vậy không đạt được ở bất kỳ mức tải nào, và knee sẽ là "không có" cho mọi `-np`, không so được gì. 15 s cho hàng chờ khoảng 6 s trên mức rảnh 9 s. 500 ms là ITL mà người dùng còn đọc kịp (≈ 2 token/s). Đây là SLO của *máy này*, không phải SLO nên ship cho người dùng thật: với SLO của đề, kết luận là máy này **không phục vụ được** Trợ lý Vận hành bằng Qwen3-8B.
+
+
+### 4a · Qwen3-8B Q4_K_M: đo được một phần, **không có knee**, không đo xong kịp
+
+Open-loop Poisson (`steps/4_sweep.py`, cùng seed 22 cho mọi mức), `ignore_eos`, `--n-predict 32`, `-c 4096 × -np`, warm-up mọi slot trước khi đo. Rate tự chọn theo 1 request một mình của `-np 1` (18,26 s/request → μ ≈ 0,055 req/s), 20 request mỗi mức, dừng một đường khi p95 TTFT > 2,5 × SLO = 37,5 s. Số liệu thô: `results/logs/sweep-auto-n20-curve-np1.json`, `…-np2.json`, `sweep-auto-n20-np4-partial.txt`.
+
+| -np | 1 request một mình: TTFT / cả request | rate (req/s) | p50 TTFT | **p95 TTFT** | ITL p50 / p95 | xong (req/s) | goodput (req/s) |
+|---|---|---|---|---|---|---|---|
+| 1 | 7.88 s / 18.26 s | 0.027 | 12.16 s | **35.45 s** | 335 / 453 ms | 0.026 | 0.014 |
+| 1 | | 0.041 | 46.61 s | **70.89 s** | 406 / 435 ms | 0.037 | 0.004 |
+| 2 | 8.93 s / 20.24 s | 0.027 | 11.52 s | **55.31 s** | 839 / 1290 ms | 0.026 | 0.008 |
+| 4 | 12.72 s / 23.17 s | 0.027 | – | **21.85 s** | 801 ms (p50) | 0.03 | 0.007 |
+
+- **Không đường nào có knee dưới SLO 15 s:** ngay mức thấp nhất (0,027 req/s, chỉ ≈ 50 % sức phục vụ của 1 slot), p95 TTFT đã 22–55 s. Với Poisson, vài request đến sát nhau là đủ xếp hàng sau một request dài 18 s.
+- **Giá của việc thêm slot (ITL):** ITL p50 tăng từ 335 ms (`-np 1`) lên 839 ms (`-np 2`) và 801 ms (`-np 4`), vượt SLO ITL 500 ms. Trên CPU 4 nhân, các slot chia nhau cùng phần tính toán, nên mỗi bước decode chậm gấp đôi mà số request xong mỗi giây không tăng (0,026–0,03 req/s ở mọi `-np`). `-np 4` có p95 TTFT thấp hơn ở mức này vì request mới không phải chờ slot trống, nhưng TTFT khi rảnh đã là 12,7 s và ITL thì vỡ SLO.
+- **Vì sao không đo xong:** để có ≥ 4 mức cho mỗi đường, mình phải đo các mức ≤ 0,027 req/s. 10 request ở 0,008 req/s riêng thời gian chờ đến đã ≈ 21 phút, nên 3 đường × 4 mức ≈ 3 giờ. Lần chạy mức thấp (0,008 / 0,012 / 0,018 / 0,027, n = 10) bị dừng ở mức đầu của `-np 1`, chưa có điểm nào (`results/logs/sweep-8b-lowrate-partial.txt`). **Do chọn model 8B trên máy chỉ có CPU, task 4 không kịp với 8B**, nên knee bên dưới được đo bằng **Qwen3-0.6B**.
+
+### 4b · Qwen3-0.6B Q8_0: knee
+
+**SLO (ghi lúc 2026-12-08 22:33, trước khi đo 0.6B): TTFT p95 ≤ 2 s · ITL ≤ 100 ms**, đúng mặc định của đề. Với 0.6B, mỗi token rẻ hơn 8B khoảng 13 lần, nên SLO gốc có cơ hội đạt; không cần nới như ở 4a.
+Bản quant: **Q8_0**. Mình không đo gate cho 0.6B. Số của GV (`reference/m4air16-qwen3-0.6b/quant.json`) cho thấy 0.6B Q4_K_M trượt cả cửa 1 lẫn cửa 3, còn Q8_0 qua, nên mình dùng Q8_0.
+
+[điền kết quả sau khi đo 0.6B]
 
 ![Knee](../results/sweep.svg)
 
