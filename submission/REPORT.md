@@ -1,18 +1,19 @@
 # LAB 22 · Báo cáo: engine + quant nào cho Trợ lý Vận hành trên máy của chúng tôi?
 
 Nhóm: Nguyễn Hoa Thanh Tùng (2A202603519) · Máy: Intel Core i5-1035G1 (4 nhân / 8 luồng, AVX-512), 16 GB RAM, Windows 10 Pro; GPU NVIDIA MX230 2 GB **không dùng** (bản build CPU) · Engine + phiên bản: llama.cpp b12977 (commit 1579b0254, `llama-b12977-bin-win-cpu-x64`)
-Model: Qwen3-8B (Q4_K_M, Q8_0 từ `Qwen/Qwen3-8B-GGUF`) · Ngày đo: 2026-12-08
+Model: Qwen3-8B (Q4_K_M, Q8_0 từ `Qwen/Qwen3-8B-GGUF`) cho task 1–3; **Qwen3-0.6B Q8_0** (tự `llama-quantize` từ BF16) cho knee ở task 4, vì 8B không đo kịp trên CPU (mục 4a) · Ngày đo: 2026-12-08
 
 ## Khuyến nghị
 
-[điền 2–3 câu: dùng engine nào, bản quant nào, mấy slot (-np); throughput hoặc goodput tại knee dưới SLO; bản đó qua gate hay không.]
+**Laptop này không phục vụ được Trợ lý Vận hành dưới SLO, ở cấu hình nào đã đo: không có knee.** Với Qwen3-8B, ngay 0,027 req/s đã cho p95 TTFT 35,45 s (`-np 1`), so với SLO đã nới là 15 s. Với Qwen3-0.6B Q8_0, ngay mức thấp nhất 0,089 req/s, p95 TTFT đã 6,92–10,61 s, so với SLO 2 s của đề. Một request đứng một mình cũng đã mất 2,5 s TTFT (0.6B) hoặc 7,9 s (8B). Goodput cao nhất chỉ 0,004 req/s.
+Nếu vẫn phải chạy trên máy này, mình chọn: **llama.cpp b12977 (CPU) + `Qwen3-8B-Q4_K_M.gguf` + `-np 1`**. Q4_K_M **qua gate** (KLD 0,0154 so với Q8_0, top-1 90,39 %, tiếng Việt 24/30, không tụt) và decode nhanh hơn Q8_0 1,61× (5,98 so với 3,72 t/s). Chọn `-np 1` vì thêm slot trên CPU 4 nhân làm ITL tăng gấp đôi (335 → 839 ms với 8B) mà không xong thêm request nào mỗi giây. Muốn đạt SLO 2 s thì phải chuyển sang máy có GPU, không phải chỉnh cờ.
 
 | | Giá trị | Lấy từ |
 |---|---|---|
-| Bản quant khuyến nghị | [điền tên file] | `results/quant.json` |
-| Số slot (-np) | [điền] | `results/sweep.json` |
-| Knee dưới SLO (req/s) | [điền] | `results/sweep.json` |
-| SLO đã ghi trước khi đo | TTFT p95 ≤ 15 s · ITL ≤ 500 ms (nới từ 2 s / 100 ms của đề, xem mục 4) | `results/sweep.json` → `slo` |
+| Bản quant khuyến nghị | `Qwen3-8B-Q4_K_M.gguf` (qua gate) | `results/quant.json` |
+| Số slot (-np) | 1 (8B); với 0.6B không `-np` nào đạt SLO | `results/sweep.json`, `results/logs/sweep-auto-n20-curve-np*.json` |
+| Knee dưới SLO (req/s) | **không có**: `knee_rate = null` cho `-np` 1, 2, 4 | `results/sweep.json` |
+| SLO đã ghi trước khi đo | 0.6B (`results/sweep.json`): TTFT p95 ≤ 2 s · ITL ≤ 100 ms (của đề). 8B: TTFT p95 ≤ 15 s · ITL ≤ 500 ms (nới, mục 4a) | `results/sweep.json` → `slo` |
 
 ## 1 · KV calculator
 
@@ -112,10 +113,37 @@ Open-loop Poisson (`steps/4_sweep.py`, cùng seed 22 cho mọi mức), `ignore_e
 **SLO (ghi lúc 2026-12-08 22:33, trước khi đo 0.6B): TTFT p95 ≤ 2 s · ITL ≤ 100 ms**, đúng mặc định của đề. Với 0.6B, mỗi token rẻ hơn 8B khoảng 13 lần, nên SLO gốc có cơ hội đạt; không cần nới như ở 4a.
 Bản quant: **Q8_0**. Mình không đo gate cho 0.6B. Số của GV (`reference/m4air16-qwen3-0.6b/quant.json`) cho thấy 0.6B Q4_K_M trượt cả cửa 1 lẫn cửa 3, còn Q8_0 qua, nên mình dùng Q8_0.
 
-[điền kết quả sau khi đo 0.6B]
+`results/sweep.json` · `steps/4_sweep.py --model models/Qwen3-0.6B-Q8_0.gguf --np 1 2 4 --min-levels 4`. Open-loop Poisson, seed 22 (cùng chuỗi đến cho mọi mức và mọi `-np`), 20 request mỗi mức, `ignore_eos`, `--n-predict 32`, `-c 4096 × -np`, warm-up mọi slot (2 vòng × `-np` request). Rate tự chọn = 0,5–1,25 × sức phục vụ của 1 slot (1 request một mình: TTFT 2,51 s, cả request 5,62 s). `--min-levels 4`: mỗi đường đo đủ 4 mức kể cả khi đã vỡ SLO, để thấy hình dạng đường.
+
+| -np | 1 request một mình (TTFT) | rate (req/s) | p50 TTFT | **p95 TTFT** | ITL p50 / p95 | xong (req/s) | lỗi |
+|---|---|---|---|---|---|---|---|
+| 1 | 2.51 s | 0.089 | 2.97 s | **10.61 s** | 93 / 103 ms | 0.087 | 0 |
+| 1 | | 0.133 | 6.82 s | **13.51 s** | 99 / 124 ms | 0.123 | 0 |
+| 1 | | 0.178 | 19.00 s | **24.90 s** | 100 / 127 ms | 0.144 | 0 |
+| 1 | | 0.222 | 19.07 s | **26.91 s** | 101 / 118 ms | 0.142 | 3 (> 30 s) |
+| 2 | 2.79 s | 0.089 | 2.76 s | **10.18 s** | 152 / 252 ms | 0.087 | 0 |
+| 2 | | 0.133 | 2.81 s | **10.52 s** | 150 / 240 ms | 0.130 | 0 |
+| 2 | | 0.178 | 3.17 s | **11.44 s** | 164 / 244 ms | 0.167 | 0 |
+| 2 | | 0.222 | 4.39 s | **11.87 s** | 166 / 247 ms | 0.202 | 0 |
+| 4 | 2.69 s | 0.089 | 2.84 s | **6.92 s** | 169 / 515 ms | 0.087 | 0 |
+| 4 | | 0.133 | 2.76 s | **4.83 s** | 164 / 364 ms | 0.129 | 0 |
+| 4 | | 0.178 | 3.25 s | **10.12 s** | 332 / 450 ms | 0.159 | 0 |
+| 4 | | 0.222 | 2.75 s | **9.93 s** | 325 / 574 ms | 0.208 | 0 |
+
+- **Knee dưới SLO 2 s: không có, ở cả ba đường** (`knee_rate = null`). Ngay khi rảnh, một request đã có TTFT 2,5–2,8 s: trên CPU này, 0.6B vẫn mất ~2,5 s để tính ~40 token mới trên nền 3k token trong cache. Chỉ 1/20 request ở mức thấp nhất đạt SLO (goodput 0,004 req/s).
+- **Thông lượng:** `-np 1` bão hoà ở ~0,14 req/s. Từ 0,178 req/s, số request xong mỗi giây thấp hơn số đến, p50 TTFT nhảy lên 19 s, và 3 request quá 30 s. `-np 2` và `-np 4` vẫn theo kịp tới 0,222 req/s (xong 0,20–0,21 req/s), nên thêm slot **có** tăng thông lượng với 0.6B. Điều này khác 8B: với 8B, mọi `-np` đều kẹt ở ~0,03 req/s.
+- **Giá của slot (ITL):** ITL p50 đi từ 93–101 ms (`-np 1`, vừa đúng SLO 100 ms) lên 150–166 ms (`-np 2`) và 164–332 ms (`-np 4`). ITL p95 của `-np 4` lên tới 515–574 ms. Mỗi slot thêm vào là một chuỗi decode nữa tranh 4 nhân CPU. Chỉ `-np 1` giữ được ITL ≤ 100 ms, nhưng đó lại là đường nghẽn sớm nhất.
+- **Phân tích sau khi đo (không phải SLO đã cam kết):** đọc lại cùng dữ liệu với ngưỡng TTFT p95 nới ra thì: ≤ 8 s → chỉ `-np 4` có knee 0,133 req/s; ≤ 12 s → `-np 2` và `-np 4` có knee ≥ 0,222 req/s (mức cao nhất đã đo), `-np 1` có knee 0,089. Nếu chấp nhận SLO kiểu đó, `-np 2` là điểm cân bằng: ITL ~150–166 ms, thông lượng 0,20 req/s.
+- p95 của 20 request là giá trị thứ 19, nên dễ bị 1–2 request xui đẩy lên. Ví dụ ở `-np 4`, mức 0,133 có p95 thấp hơn mức 0,089.
 
 ![Knee](../results/sweep.svg)
 
 ## Giới hạn
 
-[điền: điều gì có thể làm số của bạn sai hoặc không áp dụng được ở nơi khác: máy đang chạy app khác, số lần lặp, model nhỏ hơn đề, tập văn bản KLD nhỏ, task tiếng Việt chỉ 30 câu…]
+- **Máy chỉ có CPU** (i5-1035G1, 4 nhân, laptop 2019, không dùng MX230 2 GB). Mọi số tốc độ chỉ đúng cho máy này. Trên Mac M-series hay máy có GPU, prefill nhanh hơn 4–10×, nên knee và cả kết luận "quant tăng tốc prefill" (mục 3) có thể khác.
+- **Knee đo bằng Qwen3-0.6B, không phải 8B của đề.** 8B chỉ có 1–2 mức mỗi `-np` (mục 4a), với SLO đã nới 15 s / 500 ms. Knee của 0.6B **không** áp dụng cho 8B, vì mỗi request 8B lâu hơn ~3–4× trên máy này. Bản 0.6B Q8_0 dùng cho sweep **không được đo gate**. Mình chọn nó dựa trên số của GV, không phải số của mình.
+- **Base KLD là Q8_0, không phải BF16** (không có file của GV). KLD của Q4_K_M vì vậy hơi thấp hơn thực tế. Top-1 90,39 % chỉ hơn ngưỡng 90 % một khoảng nhỏ hơn sai số (± 0,65 %). Tập văn bản KLD nhỏ (8 chunk × 512 token, văn bản LogiX tự sinh).
+- **30 task tiếng Việt** chỉ đủ thấy chênh lệch lớn (1 câu = 3,33 điểm). Cửa 2 (context dài) không đo.
+- **Máy không sạch:** Chrome và Zalo (~3,8 GB RAM) mở trong lúc đo task 3–4. Lần đo task 3 đầu tiên bị hệ thống dừng vì thiếu RAM khi nạp Q8_0 (8,7 GB) và đã được đo lại. Một mẫu tg của Q4_K_M rơi xuống 5,36 t/s (các mẫu khác 6,07–6,18). Laptop nóng dần qua hơn 6 giờ đo, nên prefill lạnh dao động 15,3–17,4 t/s ở task 2.
+- **Số lần lặp:** `llama-bench` 5 lần. Task 2 có 20 lượt mỗi biến thể nhưng chạy một lần, không lặp lại cả thí nghiệm. Sweep 20 request mỗi mức (p95 = giá trị thứ 19), một lần chạy.
+- **Script đã sửa so với starter** (đều có trong git): `servekit/server.py` (Windows không gửi được SIGINT → `terminate()`); `steps/3_quant.py` và `steps/4_sweep.py` (lưu checkpoint từng model/đường để chạy tiếp được; `--warmup-timeout` vì warm-up `-np 4` với 8B trên CPU > 600 s; `--min-levels`). Chạy với `PYTHONUTF8=1` vì console Windows không in được ký tự tiếng Việt/mũi tên.
