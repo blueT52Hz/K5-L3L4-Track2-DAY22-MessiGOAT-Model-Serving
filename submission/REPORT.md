@@ -64,9 +64,25 @@ Thời điểm hiện tại: 08:4…`, tới chữ số giờ đầu tiên khác
 
 ## 3 · Quant ladder và gate
 
-Ngưỡng (đã ghi trong `submission/gate.json` trước khi đo): [điền ba ngưỡng và một câu lý do]
+Ngưỡng (ghi trong `submission/gate.json` lúc 2026-12-08 19:27:50, trước lần đo đầu; `results/quant.json` đo lúc 20:37): **mean KLD ≤ 0,05 · trùng token đầu ≥ 90 % · điểm tiếng Việt tụt ≤ 5 điểm % so với bản lớn nhất.**
+Lý do: Qwen3-8B lớn hơn 0.6B nhiều nên chịu quant tốt hơn, vì vậy mình đặt cửa 1 chặt hơn ví dụ của GV (0,10 / 85 %). Với 30 task, 1 câu = 3,33 điểm, nên ngưỡng 5 điểm nghĩa là chỉ chấp nhận tụt tối đa 1 câu.
 
-[điền: bảng kích thước, tg t/s ± độ lệch, pp t/s, mean KLD, same-top %, điểm tiếng Việt, qua/trượt gate. Quant tăng tốc pha nào, không tăng tốc pha nào?]
+> **Sai khác so với đề: base KLD là Q8_0, không phải BF16.** Không có file `Qwen3-8B-base.kld` của GV, và tự tính từ BF16 (~16 GB) thì không vừa RAM. Vì vậy base logits được tính bằng `llama-perplexity --kl-divergence-base` từ **Qwen3-8B-Q8_0** trên `data/logix/kld_text.txt`, `-c 512`, 8 chunk (file 620 MB, khớp cỡ GV nêu).
+> Hệ quả: (1) KLD của Q4_K_M ở đây là KLD *so với Q8_0*. Nó thấp hơn KLD so với BF16 một chút, vì Q8_0 cũng lệch BF16 một ít (thường cỡ 0,001). (2) Dòng Q8_0 so với chính nó (KLD ≈ 0, top 99,95 %) chỉ là kiểm tra tính nhất quán, **không phải** một phép đo cửa 1 thật cho Q8_0. Khi có file của GV thì chạy lại với `--kld-base`.
+
+`llama-bench -p 512 -n 128 -r 5` (5 lần lặp, mean ± stddev), CPU 4 luồng, llama.cpp b12977. KLD: `llama-perplexity --kl-divergence -c 512 --chunks 8`. Cửa 3: 30 task `vi_tasks.jsonl`, greedy (`temperature 0`, `seed 0`), `n_predict 32`.
+
+| Bản | GiB | pp512 t/s | tg128 t/s | mean KLD (vs Q8_0) | KLD p99 | trùng top % | PPL(Q)/PPL(base) | VN /30 | tụt VN | Gate |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **Qwen3-8B-Q4_K_M.gguf** | 4.68 | 23.55 ± 0.33 | **5.98 ± 0.35** | 0.0154 | 0.178 | 90.39 ± 0.65 | 1.0118 | 24 | 0 điểm | **QUA** (cửa 1 + 3) |
+| Qwen3-8B-Q8_0.gguf | 8.11 | 10.28 ± 0.07 | 3.72 ± 0.09 | (base) ≈ 0 | – | (base) 99.95 | 1.0000 | 24 | (tham chiếu) | QUA* |
+
+\*Q8_0 qua cửa 3 vì là bản tham chiếu. Cửa 1 của Q8_0 không đo được vì nó chính là base (xem ghi chú trên). Cửa 2 (context dài) không đo, `door2_long_context = null`.
+
+- **Q4_K_M qua gate.** Mean KLD 0,0154 dưới ngưỡng 0,05 rất xa. Trùng top-1 90,39 % chỉ **vừa** qua 90 %, và sai số ± 0,65 % lớn hơn khoảng cách tới ngưỡng. Đây là cửa sát nhất, nên với văn bản khác thì kết quả có thể trượt. Cửa 3: hai bản cùng đúng 24/30, sai **đúng 6 câu giống nhau** (vi15, vi19, vi29 loại `overload`/`medical`: trả "có" thay vì "không"; vi17, vi27 `phone3`: lấy 3 số cuối điện thoại sai; vi28 `time_add`: 11:00 thay vì 11:30). Vậy các lỗi này đến từ chính model 8B với prompt không suy nghĩ (`<think>` rỗng), không phải từ quant.
+- **Decode:** Q4_K_M nhanh hơn Q8_0 **1,61×** (5,98 so với 3,72 t/s), gần với tỉ lệ kích thước 1,73× (8,11/4,68 GiB). Decode bị giới hạn bởi băng thông bộ nhớ: mỗi token phải đọc toàn bộ trọng số một lần.
+- **Prefill: khác README.** README nói quant không tăng tốc prefill. Điều đó đúng trên GPU/Metal, nơi prefill bị giới hạn bởi tính toán. **Trên CPU này, Q4_K_M prefill nhanh hơn 2,29×** (23,55 so với 10,28 t/s). Lý do có thể là CPU 4 nhân yếu tới mức prefill vẫn phụ thuộc vào việc giải nén/đọc trọng số, cộng thêm kernel `CPU_REPACK` của llama.cpp cho Q4_K, dùng AVX-512 VNNI (log ghi `REPACK = 1`), không áp dụng cho Q8_0. Kết luận "quant không tăng tốc prefill" vì vậy **không** đúng trên máy này. Đây đúng là lý do phải tự đo.
+- Ghi chú về độ ổn định: một mẫu tg của Q4_K_M rơi xuống 5,36 t/s (4 mẫu còn lại 6,07–6,18), nên stddev 0,35. Khả năng là do Chrome/Zalo đang mở hoặc máy nóng lên. Lần đo đầu (bị hệ thống dừng vì thiếu RAM khi chạy Q8_0) không được dùng.
 
 ![Quant ladder](../results/quant.svg)
 

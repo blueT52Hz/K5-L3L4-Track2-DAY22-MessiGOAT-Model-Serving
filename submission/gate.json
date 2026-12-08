@@ -1,6 +1,6 @@
 {
- "max_mean_kld": null,
- "min_same_top_pct": null,
- "max_vi_drop_pts": null,
- "why": ""
+ "max_mean_kld": 0.05,
+ "min_same_top_pct": 90,
+ "max_vi_drop_pts": 5,
+ "why": "Qwen3-8B lớn hơn nhiều so với 0.6B nên chịu quant tốt hơn: đặt chặt hơn ví dụ của GV (KLD ≤ 0,05, top-1 ≥ 90 %); trên 30 task tiếng Việt chỉ chấp nhận tụt tối đa 1 câu (3,33 điểm) so với bản lớn nhất. Không có base BF16 của GV nên base logits tính từ Q8_0 (ghi rõ trong REPORT)."
 }

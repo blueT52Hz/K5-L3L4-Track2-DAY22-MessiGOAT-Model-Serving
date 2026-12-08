@@ -115,13 +115,24 @@ def main():
     rows = []
     for m in a.models:
         name = Path(m).name
+        # resume: each finished model is checkpointed, so a crash/kill mid-ladder only re-runs the missing models
+        ckpt = ROOT / "results" / "logs" / f"quant-row-{Path(m).stem}.json"
+        if ckpt.exists():
+            row = json.loads(ckpt.read_text(encoding="utf-8"))
+            if row.get("repeats") == a.repeats and row["kld"]["chunks"] == a.chunks and row["kld"]["ctx"] == a.ctx:
+                print(f"✓ {name}: dùng lại kết quả đã đo ({ckpt.relative_to(ROOT)})")
+                rows.append(row)
+                continue
         print(f"… {name}: llama-bench ×{a.repeats}")
         b = bench(m, a.repeats)
         print(f"… {name}: KLD ({a.chunks} chunk)")
         k = kld(m, base, a.ctx, a.chunks, ROOT / "results" / "logs" / f"kld-{Path(m).stem}.log")
         print(f"… {name}: 30 task tiếng Việt")
         v = vi_score(m, a.port)
-        rows.append({"model": name, "size_gib": Path(m).stat().st_size / 2**30, **b, "kld": k, "vi": v})
+        rows.append({"model": name, "size_gib": Path(m).stat().st_size / 2**30, **b, "kld": k, "vi": v,
+                     "measured": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+        ckpt.parent.mkdir(parents=True, exist_ok=True)
+        ckpt.write_text(json.dumps(rows[-1], ensure_ascii=False, indent=1), encoding="utf-8")
 
     ref = next((r for r in rows if a.reference and r["model"] == Path(a.reference).name), max(rows, key=lambda r: r["size_gib"]))
     for r in rows:
