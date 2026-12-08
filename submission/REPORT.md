@@ -7,7 +7,7 @@ Model: **Qwen3-0.6B** (tier `smoke`: `unsloth/Qwen3-0.6B-GGUF` BF16, tự `llama
 
 ## Khuyến nghị
 
-**llama.cpp b12977 (CPU) + `Qwen3-0.6B-Q8_0.gguf` + `-np 1`**, prompt đặt khối system + 18 tool cố định ở đầu (mục 2). Q8_0 **qua gate** (KLD 0,0013, top-1 97,6 %, tiếng Việt 22/30 so với 21/30 của BF16) và decode 41,33 t/s, nhanh hơn BF16 1,63×. Q4_K_M nhanh hơn thêm 47 % nhưng **trượt** cửa 3 (tụt 4 câu), nên không ship.
+**llama.cpp b12977 (CPU) + `Qwen3-0.6B-Q8_0.gguf` + `-np 1`**, prompt đặt khối system + 18 tool cố định ở đầu (mục 2). Q8_0 **qua gate** (KLD 0,0013, top-1 97,6 %, tiếng Việt 22/30 so với 21/30 của BF16) và decode 41.3 t/s (tg128), nhanh hơn BF16 1,63×. Q4_K_M nhanh hơn thêm 47 % nhưng **trượt** cửa 3 (tụt 4 câu), nên không ship.
 **Tuy vậy, laptop này không đạt SLO đã ghi (TTFT p95 ≤ 2 s, ITL ≤ 100 ms) ở bất kỳ `-np` nào: không có knee** (`knee_rate = null` cho `-np` 1, 2, 4). Ngay khi rảnh, một request đã có TTFT 2,5 s. Goodput cao nhất chỉ 0,004 req/s. Chọn `-np 1` vì đó là đường duy nhất giữ ITL ≈ 100 ms (93–101 ms). Thêm slot tăng thông lượng (≈ 0,14 → 0,20 req/s) nhưng đẩy ITL lên 150–330 ms. Muốn đạt SLO 2 s thì cần máy có GPU; chỉnh cờ trên CPU này không đủ.
 
 | | Giá trị | Lấy từ |
@@ -48,7 +48,19 @@ Nhận xét: cỡ KV phụ thuộc vào số lớp và số KV head, **không** 
 - **B · reuse 0**: chỉ ~14 token đầu khớp cache (tới chữ số giờ đầu tiên khác nhau), nên `prompt_n` ≈ 3.020 mỗi lượt. TTFT = một lượt prefill lạnh, đoán 10–20 s (prefill 0.6B trên CPU này ~150–300 t/s), gấp A 4–8 lần.
 - **B · reuse 256**: giống B · reuse 0. Vòng reuse của `server-context.cpp` chỉ bỏ qua token thừa trong cache, không bỏ qua token mới của prompt, nên token giờ đổi ở đầu chặn mọi khớp phía sau. Với 8B mình đã thấy đúng như vậy (Phụ lục).
 
-**Kết quả:** [điền sau khi đo]
+**Kết quả** (`results/prompt_order.json`): Qwen3-0.6B Q8_0, llama-server b12977 CPU, `-c 8192 -np 1`, 20 lượt đếm + 1 lượt khởi động không đếm cho mỗi biến thể, `n_predict` 8, `temperature` 0, `cache_prompt: true`, `id_slot: 0`.
+
+| Biến thể | TTFT trung vị | TTFT min–max | `prompt_n` trung vị (min–max) | `cache_n` trung vị (min–max) |
+|---|---|---|---|---|
+| A · reuse 0 | **2522 ms** (2.52 s) | 2.03–2.93 s | 42.5 (35–51) | 2990 (2989–2992) |
+| B · reuse 0 | **32006 ms** (32.01 s) | 30.63–38.72 s | 3018.5 (3011–3027) | 14 (13–16) |
+| B · reuse 256 | **33260 ms** (33.26 s) | 30.81–40.28 s | 3018.5 (3011–3027) | 14 (13–16) |
+
+- **Dự đoán đúng về cơ chế, đọc ra từ `cache_n`/`prompt_n`.** Ở A, ~2990 token lấy từ cache và mỗi lượt chỉ tính lại 42.5 token (giờ + câu hỏi). Ở B, chỉ 14 token đầu khớp cache (tới chữ số giờ đầu tiên khác nhau). Hơn 3.000 token còn lại phải prefill lại mỗi lượt. Đặt giờ lên đầu làm TTFT chậm **12.7×**. Cùng token, chỉ khác thứ tự.
+- **`--cache-reuse 256` không cứu được B**: `cache_n` và `prompt_n` của B·reuse 256 giống hệt B·reuse 0 ở mọi lượt. TTFT trung vị chênh +3.9 %, chỉ là nhiễu: số token tính lại như nhau.
+- **`--trim-demo`: `--cache-reuse` dùng để làm gì.** Prompt cũ có một ghi chú ca trước ở đầu, prompt mới bỏ ghi chú đó (giống việc cắt lịch sử). Với reuse 0, prompt mới có `cache_n` = 3 và TTFT 29940 ms (tính lại 3000 token). Với reuse 256, `cache_n` = 3002 và TTFT **377 ms** (chỉ tính lại 1 token). Reuse bỏ qua được đoạn token *thừa trong cache* rồi nối chunk khớp phía sau. Nó không bỏ qua được token *mới* trong prompt, nên cứu được việc cắt lịch sử nhưng không cứu được giờ đặt ở đầu.
+- **So với dự đoán:** A 2.52 s (đoán ≈ 2,5 s), B 32.0 s (đoán 10–20 s). Prefill lạnh thực tế chỉ ~90 t/s khi có context 3k, chậm hơn 138 t/s đo bằng `llama-bench` pp512, vì attention với context dài tốn thêm.
+- Kết luận cho Trợ lý Vận hành: luôn để khối system + 18 tool cố định ở **đầu** prompt, còn giờ và dữ liệu đổi theo lượt thì đặt ở **cuối**.
 
 ![TTFT theo lượt](../results/prompt_order.svg)
 
